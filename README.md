@@ -41,6 +41,20 @@
 - 因为 `tempfile.TemporaryDirectory` 清理是动态查 `shutil.rmtree`（3.11 `tempfile.py:890`），还原后**所有插件**的 rmtree/临时目录清理都自动绕过启动器 IPC，装本包即免疫，无需逐台打补丁。
 - 单测：`tests/test_shutil_guard.py`（干净环境 noop；仿 swl 闭包 wrapper 还原后 rmtree/TemporaryDirectory 不走 wrapper；无原函数的合成 wrapper 走兜底实现并验 read-only 嵌套树/缺失路径报错/onerror；确认 `__init__.py` 先于其它导入执行）。
 
+## 音频接缝平滑节点 `P1_AudioSeamSmooth`（同包，2026-12-31 新增）
+
+专门解决链引擎在 `cut(0)` 硬切或跨场景拼接（`overlap=0` 导致音频上下文清零）时的环境声断层、低频轰鸣突变问题（零外部重依赖，纯 `torch + numpy`）：
+
+- **位置**：接在 `#216 MiniMaxH3ChainAssemble`（或 `GetVideoComponents`）输出 `AUDIO` 之后，再送进最终视频合成。
+- **核心参数**：
+  - `mode`：`auto_from_state`（自动读取 `state["plan"]` 里所有 `cut(0)` 切点秒数）/ `manual_times`（逗号手动填秒数）/ `auto_detect`（自动检测 `≥6.5 dB` 响度突变）/ `off`（透传）
+  - `level_scenes`：跨切点平滑响度对齐（默认 `True`，保留人声动态不抽吸）
+  - `sub_bass_smooth`：切点 `<140 Hz` 低频轰鸣平滑压制（默认 `0.30`）
+  - `seam_ms`：切点微羽化窗口（默认 `140 ms`，无倒放卡顿）
+  - `transition_sfx_gain`：可选切点柔和低频气浪过渡（默认 `0.0` 关闭；建议 `0.25~0.35`）
+  - 可选 `bgm_audio` + `bgm_volume_db`（默认 `-16 dB`）：外挂连续背景音乐/环境底噪，自动重采样/循环裁切并在人声段平滑闪避。
+- 单测：`tests/test_audio_seam_smooth.py`（注册 / state 解析 / 响度跃变收敛 / 自动检测 + BGM 混音 + Whoosh / off 透传）。
+
 ## 接线方式
 将 `P1 H3 链引擎二采桥接 (207↔1681)` 放在子图 `[1799]` 和 `[1680] SaveLatent` 之间：
 - 输入：`state` ← `[1799].state`，`noise_seed` ← `[1799].noise_seed`
