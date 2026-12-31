@@ -13,6 +13,11 @@ from __future__ import annotations
 
 import logging
 import math
+import os
+import shutil
+import subprocess
+import tempfile
+import wave
 from typing import Any, List, Optional, Tuple
 
 import numpy as np
@@ -397,9 +402,162 @@ class P1_AudioSeamSmooth:
         return ({"waveform": out_tensor, "sample_rate": sr}, seams_str, last_info)
 
 
+class P1_VideoAudioSeamSmooth:
+    """ComfyUI node: plug directly after #216 MiniMaxH3ChainAssemble.video_path.
+
+    Reads the assembled MP4's audio stream via ffmpeg, applies cut(0) audio seam smoothing
+    (macro loudness leveling + <140Hz sub-bass smoothing + optional BGM/whoosh), and
+    losslessly remuxes (-c:v copy) with zero video quality loss.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "video_path": ("STRING", {"forceInput": True}),
+                "mode": (["auto_from_state", "manual_times", "auto_detect", "off"], {"default": "auto_from_state"}),
+                "seam_ms": ("INT", {"default": 140, "min": 0, "max": 600, "step": 10}),
+                "level_scenes": ("BOOLEAN", {"default": True}),
+                "sub_bass_smooth": ("FLOAT", {"default": 0.30, "min": 0.0, "max": 0.80, "step": 0.05}),
+                "transition_sfx_gain": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "overwrite_input": ("BOOLEAN", {"default": True}),
+            },
+            "optional": {
+                "state": ("*",),
+                "cut_times_sec": ("STRING", {"default": "", "multiline": False}),
+                "bgm_audio": ("AUDIO",),
+                "bgm_volume_db": ("FLOAT", {"default": -16.0, "min": -40.0, "max": 0.0, "step": 1.0}),
+            },
+        }
+
+    RETURN_TYPES = ("STRING", "STRING", "STRING")
+    RETURN_NAMES = ("video_path", "seam_times", "info")
+    FUNCTION = "process"
+    CATEGORY = "P1_H3UpscaleBridge"
+
+    @staticmethod
+    def _find_ffmpeg() -> str:
+        ff = shutil.which("ffmpeg")
+        if ff:
+            return ff
+        try:
+            import imageio_ffmpeg
+            return imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            return "ffmpeg"
+
+    def process(
+        self,
+        video_path: str,
+        mode: str = "auto_from_state",
+        seam_ms: int = 140,
+        level_scenes: bool = True,
+        sub_bass_smooth: float = 0.30,
+        transition_sfx_gain: float = 0.0,
+        overwrite_input: bool = True,
+        state: Any = None,
+        cut_times_sec: str = "",
+        bgm_audio: Optional[dict] = None,
+        bgm_volume_db: float = -16.0,
+    ):
+        vp = (video_path or "").strip()
+        if mode == "off" or not vp or not os.path.isfile(vp):
+            return (vp, "", f"P1_VideoAudioSeamSmooth: bypass (mode={mode}, exists={os.path.isfile(vp) if vp else False})")
+
+        ffmpeg = self._find_ffmpeg()
+        with tempfile.TemporaryDirectory(prefix="p1_audio_seam_") as tmp:
+            in_wav = os.path.join(tmp, "in.wav")
+            out_wav = os.path.join(tmp, "out.wav")
+            out_mp4 = os.path.join(tmp, "out.mp4")
+
+            r1 = subprocess.run(
+                [ffmpeg, "-y", "-i", vp, "-vn", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", in_wav],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            if r1.returncode != 0 or not os.path.isfile(in_wav) or os.path.getsize(in_wav) < 128:
+                return (vp, "", "P1_VideoAudioSeamSmooth: skipped (no audio stream in video)")
+
+            with wave.open(in_wav, "rb") as w:
+                sr = w.getframerate()
+                ch = w.getnchannels()
+                raw = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
+            tc = raw.reshape(-1, ch).astype(np.float32) / 32768.0
+            dur = tc.shape[0] / float(sr)
+
+            if mode == "auto_from_state":
+                cuts = extract_cut_times_from_state(state, dur)
+                if not cuts and cut_times_sec.strip():
+                    cuts = parse_manual_times(cut_times_sec, dur)
+            elif mode == "manual_times":
+                cuts = parse_manual_times(cut_times_sec, dur)
+            else:
+                cuts = auto_detect_audio_seams(tc.mean(axis=1), sr)
+
+            bgm_np = None
+            if isinstance(bgm_audio, dict) and "waveform" in bgm_audio:
+                bw = bgm_audio["waveform"].detach().cpu().float().numpy()
+                if bw.ndim == 2:
+                    bw = bw[None, :, :]
+                bgm_np = bw[0].T
+                bsr = int(bgm_audio.get("sample_rate", sr))
+                if bsr != sr and bgm_np.shape[0] > 1:
+                    new_len = max(1, int(round(bgm_np.shape[0] * sr / bsr)))
+                    old_idx = np.linspace(0, bgm_np.shape[0] - 1, new_len, dtype=np.float32)
+                    bgm_np = np.stack(
+                        [np.interp(old_idx, np.arange(bgm_np.shape[0]), bgm_np[:, c]) for c in range(bgm_np.shape[1])],
+                        axis=1,
+                    ).astype(np.float32)
+
+            y_tc, info = smooth_audio_seams(
+                tc,
+                sr=sr,
+                cut_times=cuts,
+                seam_ms=seam_ms,
+                level_scenes=level_scenes,
+                sub_bass_smooth=sub_bass_smooth,
+                transition_sfx_gain=transition_sfx_gain,
+                bgm_tc=bgm_np,
+                bgm_volume_db=bgm_volume_db,
+            )
+
+            out_i16 = np.clip(y_tc * 32767.0, -32768, 32767).astype(np.int16)
+            with wave.open(out_wav, "wb") as wo:
+                wo.setnchannels(ch)
+                wo.setsampwidth(2)
+                wo.setframerate(sr)
+                wo.writeframes(out_i16.tobytes())
+
+            r2 = subprocess.run(
+                [
+                    ffmpeg, "-y", "-i", vp, "-i", out_wav,
+                    "-map", "0:v:0", "-map", "1:a:0",
+                    "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", str(sr),
+                    "-movflags", "+faststart", out_mp4,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            if r2.returncode != 0 or not os.path.isfile(out_mp4):
+                return (vp, "", f"P1_VideoAudioSeamSmooth: ffmpeg remux failed ({r2.returncode})")
+
+            if overwrite_input:
+                final_path = vp
+            else:
+                stem, ext = os.path.splitext(vp)
+                final_path = f"{stem}_audio_smooth{ext or '.mp4'}"
+            shutil.copy2(out_mp4, final_path)
+
+        seams_str = ", ".join(f"{c:.3f}" for c in cuts)
+        _LOG.info(info)
+        return (final_path, seams_str, info)
+
+
 NODE_CLASS_MAPPINGS = {
     "P1_AudioSeamSmooth": P1_AudioSeamSmooth,
+    "P1_VideoAudioSeamSmooth": P1_VideoAudioSeamSmooth,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "P1_AudioSeamSmooth": "P1 音频接缝平滑（cut(0) 断层消除 + BGM）",
+    "P1_AudioSeamSmooth": "P1 音频接缝平滑（AUDIO 流）",
+    "P1_VideoAudioSeamSmooth": "P1 成片音频接缝平滑（接 #216 之后）",
 }
